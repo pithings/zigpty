@@ -114,14 +114,15 @@ fn winExitMonitorThread(ctx: *WinConPtyContext) void {
     alloc.destroy(ctx);
 }
 
-/// spawn(file, args, env, cwd, cols, rows, onData, onExit) → { pid, handle }
+/// spawn(file, args, env, cwd, cols, rows, onData, onExit, conptyDll?) → { pid, handle }
+/// conptyDll: the path of a conpty.dll to use instead of the system's ConPTY; "" or left out for the system's.
 pub fn spawn(env: napi.napi_env, info: napi.napi_callback_info) callconv(.c) napi.napi_value {
     return spawnImpl(env, info) catch return pty.returnUndef(env);
 }
 
 fn spawnImpl(env: napi.napi_env, info: napi.napi_callback_info) !napi.napi_value {
-    var argc: usize = 8;
-    var argv: [8]napi.napi_value = undefined;
+    var argc: usize = 9;
+    var argv: [9]napi.napi_value = undefined;
     try napi.check(env, napi.napi_get_cb_info(env, info, &argc, &argv, null, null));
 
     if (argc < 8) {
@@ -182,8 +183,24 @@ fn spawnImpl(env: napi.napi_env, info: napi.napi_callback_info) !napi.napi_value
     const cols = pty.clampU16(cols_i32);
     const rows = pty.clampU16(rows_i32);
 
+    // the ConPTY: a conpty.dll's when a path is given, else the system's
+    var api: *const win.ConPtyApi = &win.system_api;
+    if (argc >= 9) {
+        const dll_str = try pty.getStringAlloc(env, argv[8], a);
+        if (dll_str.len > 0) {
+            const dll_w = win.utf8ToUtf16Alloc(a, dll_str) catch {
+                _ = napi.napi_throw_error(env, null, "invalid conptyDll");
+                return error.NapiFailed;
+            };
+            api = win.loadConPtyDll(dll_w) orelse {
+                _ = napi.napi_throw_error(env, null, "conptyDll could not be loaded");
+                return error.NapiFailed;
+            };
+        }
+    }
+
     // Phase 1: Create ConPTY (pipes + pseudo console, no process yet)
-    var setup = win.createConPty(cols, rows) catch {
+    var setup = win.createConPtyWith(cols, rows, api) catch {
         _ = napi.napi_throw_error(env, null, "ConPTY creation failed");
         return error.NapiFailed;
     };

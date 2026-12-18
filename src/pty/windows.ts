@@ -57,6 +57,7 @@ export class WindowsPty extends BasePty {
       (info) => {
         this._handleExit(info);
       },
+      options?.conptyDll ?? "",
     );
 
     this.pid = result.pid;
