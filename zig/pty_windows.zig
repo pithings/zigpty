@@ -25,7 +25,30 @@ pub const COORD = extern struct {
     y: i16,
 };
 
-pub const HPCON = *opaque {};
+/// The pseudo console handle as Windows gives it.
+pub const RawHPCON = *opaque {};
+
+/// The three ConPTY functions, from kernel32 (the system's) or from a conpty.dll shipped with an app (the one Windows
+/// Terminal ships, with OpenConsole.exe beside it). A newer ConPTY passes through what the system's may keep for
+/// itself, the mouse modes programs ask for (DECSET 1000-1006) among them.
+pub const ConPtyApi = struct {
+    create: *const fn (COORD, HANDLE, HANDLE, DWORD, *RawHPCON) callconv(.c) HRESULT,
+    resize: *const fn (RawHPCON, COORD) callconv(.c) HRESULT,
+    close: *const fn (RawHPCON) callconv(.c) void,
+};
+
+/// The system's ConPTY (kernel32).
+pub const system_api = ConPtyApi{
+    .create = &CreatePseudoConsole,
+    .resize = &ResizePseudoConsole,
+    .close = &ClosePseudoConsole,
+};
+
+/// A pseudo console, with the ConPTY that made it: it is resized and closed by the same one.
+pub const HPCON = struct {
+    raw: RawHPCON,
+    api: *const ConPtyApi,
+};
 
 pub const SpawnResult = struct {
     conin: HANDLE, // write end of input pipe (parent writes here)
@@ -46,7 +69,7 @@ pub const ConPtySetup = struct {
     pub fn deinit(self: *ConPtySetup) void {
         closeHandle(self.conin);
         closeHandle(self.conout);
-        ClosePseudoConsole(self.hpc);
+        self.hpc.api.close(self.hpc.raw);
         self.conin = INVALID_HANDLE;
         self.conout = INVALID_HANDLE;
     }
@@ -124,15 +147,35 @@ extern "kernel32" fn CreatePseudoConsole(
     hInput: HANDLE,
     hOutput: HANDLE,
     dwFlags: DWORD,
-    phPC: *HPCON,
+    phPC: *RawHPCON,
 ) callconv(.c) HRESULT;
 
 extern "kernel32" fn ResizePseudoConsole(
-    hPC: HPCON,
+    hPC: RawHPCON,
     size: COORD,
 ) callconv(.c) HRESULT;
 
-extern "kernel32" fn ClosePseudoConsole(hPC: HPCON) callconv(.c) void;
+extern "kernel32" fn ClosePseudoConsole(hPC: RawHPCON) callconv(.c) void;
+
+extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.c) ?*anyopaque;
+extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.c) ?*const anyopaque;
+
+/// The ConPTY of a conpty.dll, loaded once: the first one loaded serves every console asked of a conpty.dll after it.
+/// Only spawn (on the JS thread) loads it, so it needs no lock.
+var dll_api: ?ConPtyApi = null;
+
+/// The ConPTY of the conpty.dll at `path` (OpenConsole.exe beside it), loaded on first use. Null when it can't be
+/// loaded or lacks a function.
+pub fn loadConPtyDll(path: [*:0]const u16) ?*const ConPtyApi {
+    if (dll_api == null) {
+        const module = LoadLibraryW(path) orelse return null;
+        const create = GetProcAddress(module, "CreatePseudoConsole") orelse return null;
+        const resize = GetProcAddress(module, "ResizePseudoConsole") orelse return null;
+        const close = GetProcAddress(module, "ClosePseudoConsole") orelse return null;
+        dll_api = .{ .create = @ptrCast(create), .resize = @ptrCast(resize), .close = @ptrCast(close) };
+    }
+    return &dll_api.?;
+}
 
 extern "kernel32" fn InitializeProcThreadAttributeList(
     lpAttributeList: ?LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -481,6 +524,11 @@ pub fn getStats(process: HANDLE, pid: u32, allocator: std.mem.Allocator) ?lib.St
 /// Start a read thread on setup.conout before calling startProcess to ensure
 /// no output is lost for fast-exiting processes.
 pub fn createConPty(cols: u16, rows: u16) ConPtyError!ConPtySetup {
+    return createConPtyWith(cols, rows, &system_api);
+}
+
+/// createConPty with a given ConPTY (`system_api`, or one from loadConPtyDll).
+pub fn createConPtyWith(cols: u16, rows: u16, api: *const ConPtyApi) ConPtyError!ConPtySetup {
     // Create input pipe (parent writes → ConPTY reads)
     var pipe_in_read: HANDLE = INVALID_HANDLE;
     var pipe_in_write: HANDLE = INVALID_HANDLE;
@@ -499,8 +547,8 @@ pub fn createConPty(cols: u16, rows: u16) ConPtyError!ConPtySetup {
 
     // Create pseudo console
     const size = COORD{ .x = @intCast(cols), .y = @intCast(rows) };
-    var hpc: HPCON = undefined;
-    const hr = CreatePseudoConsole(size, pipe_in_read, pipe_out_write, 0, &hpc);
+    var raw: RawHPCON = undefined;
+    const hr = api.create(size, pipe_in_read, pipe_out_write, 0, &raw);
     if (hr < 0) {
         closeHandle(pipe_in_read);
         closeHandle(pipe_in_write);
@@ -516,7 +564,7 @@ pub fn createConPty(cols: u16, rows: u16) ConPtyError!ConPtySetup {
     return ConPtySetup{
         .conin = pipe_in_write,
         .conout = pipe_out_read,
-        .hpc = hpc,
+        .hpc = .{ .raw = raw, .api = api },
     };
 }
 
@@ -547,8 +595,8 @@ pub fn startProcess(
         attr_list,
         0,
         PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-        @ptrCast(hpc),
-        @sizeOf(HPCON),
+        @ptrCast(hpc.raw),
+        @sizeOf(RawHPCON),
         null,
         null,
     ) == 0) {
@@ -643,7 +691,7 @@ pub fn writeInput(conin: HANDLE, data: []const u8) ConPtyError!void {
 /// Resize the pseudo console.
 pub fn resizeConsole(hpc: HPCON, cols: u16, rows: u16) ConPtyError!void {
     const size = COORD{ .x = @intCast(cols), .y = @intCast(rows) };
-    const hr = ResizePseudoConsole(hpc, size);
+    const hr = hpc.api.resize(hpc.raw, size);
     if (hr < 0) return ConPtyError.ResizeFailed;
 }
 
@@ -674,7 +722,7 @@ pub fn closeConin(result: *SpawnResult) void {
 /// and then closes it, causing ReadFile to return EOF. Must be called while
 /// the read thread is still running (draining the pipe) to avoid deadlock.
 pub fn closePseudoConsole(hpc: HPCON) void {
-    ClosePseudoConsole(hpc);
+    hpc.api.close(hpc.raw);
 }
 
 /// Close all ConPTY handles. Must be called after read thread has finished.

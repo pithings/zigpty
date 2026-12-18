@@ -84,8 +84,20 @@ interface IPtyOptions {
   handleFlowControl?: boolean; // Intercept XON/XOFF (default: false)
   pipe?: boolean; // Force pipe-based fallback (default: false)
   terminal?: TerminalOptions | Terminal; // Bun-compatible terminal callbacks
+  conptyDll?: string; // Windows: path of a conpty.dll to use instead of the system's ConPTY
   onExit?: (exitCode: number, signal: number) => void;
 }
+```
+
+**`conptyDll` (Windows).** By default zigpty uses the ConPTY built into Windows (`kernel32`), which keeps some
+requests for itself: the mouse modes a program asks for (DECSET 1000–1006) never reach the host, so a TUI run inside
+gets no clicks. Windows Terminal ships a newer ConPTY that passes them through; give zigpty its `conpty.dll`, with
+`OpenConsole.exe` beside it (both from the MIT-licensed [Microsoft.Windows.Console.ConPTY](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY)
+package), and it uses that one instead, as node-pty's `useConptyDll` does. The first `conpty.dll` loaded serves the
+whole process; each console is resized and closed by the ConPTY that created it. Ignored on other platforms.
+
+```ts
+spawn("pwsh.exe", [], { conptyDll: "C:/path/to/conpty/conpty.dll" });
 ```
 
 **Returns:**

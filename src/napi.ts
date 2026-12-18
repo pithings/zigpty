@@ -53,6 +53,7 @@ export interface INativeWindows {
     rows: number,
     onData: (data: Buffer) => void,
     onExit: (info: { exitCode: number; signal: number }) => void,
+    conptyDll?: string,
   ): { pid: number; handle: object };
 
   write(handle: object, data: string): void;

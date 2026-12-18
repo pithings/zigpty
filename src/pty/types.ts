@@ -130,6 +130,13 @@ export interface IPtyOptions {
   handleFlowControl?: boolean;
   flowControlPause?: string;
   flowControlResume?: string;
+  /**
+   * Windows only: the path of a `conpty.dll` to use instead of the system's ConPTY, with `OpenConsole.exe` beside
+   * it (as Windows Terminal ships them, from the Microsoft.Windows.Console.ConPTY package). A newer ConPTY passes
+   * through what the system's keeps for itself, such as the mouse modes programs ask for. The first one loaded serves
+   * the whole process. Ignored elsewhere.
+   */
+  conptyDll?: string;
   /** Terminal options or an existing Terminal instance. When provided, data flows through terminal callbacks. */
   terminal?: TerminalOptions | Terminal;
   /** Called when the process exits (alternative to onExit event). */
